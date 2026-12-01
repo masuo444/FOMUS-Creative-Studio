@@ -31,11 +31,12 @@ export function verifyLineSignature(
   signature: string,
   channelSecret: string
 ): boolean {
-  const hash = crypto
-    .createHmac('SHA256', channelSecret)
-    .update(body)
-    .digest('base64')
-  return hash === signature
+  if (!channelSecret || !signature) return false
+  const expected = Buffer.from(
+    crypto.createHmac('SHA256', channelSecret).update(body).digest('base64')
+  )
+  const given = Buffer.from(signature)
+  return expected.length === given.length && crypto.timingSafeEqual(expected, given)
 }
 
 export async function replyMessage(

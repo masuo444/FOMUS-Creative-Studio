@@ -11,39 +11,55 @@ const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY || '' })
 export async function POST(request: Request) {
   const body = await request.text()
   const signature = request.headers.get('x-line-signature') || ''
-
-  // We need to find which facility this webhook belongs to
-  // For now, use a default channel secret for signature verification
-  // In production, each facility has its own LINE channel
-  const defaultSecret = process.env.LINE_CHANNEL_SECRET
-  if (!defaultSecret) {
-    return NextResponse.json({ error: 'LINE not configured' }, { status: 500 })
-  }
-
-  if (!verifyLineSignature(body, signature, defaultSecret)) {
+  if (!signature) {
     return NextResponse.json({ error: 'Invalid signature' }, { status: 401 })
   }
 
-  const webhookBody: LineWebhookBody = JSON.parse(body)
   const supabase = createAdminClient()
+
+  // Resolve the facility from the channel whose secret produced the signature.
+  // Previously the first facility with line_bot_active=true was used for every
+  // message, so any registered user could flip that flag and receive (and read)
+  // conversations sent to another channel.
+  const { data: candidates } = await supabase
+    .from('facilities')
+    .select('*')
+    .eq('line_bot_active', true)
+    .not('line_channel_secret', 'is', null)
+
+  let facility = (candidates || []).find(f =>
+    verifyLineSignature(body, signature, f.line_channel_secret)
+  ) || null
+
+  if (!facility) {
+    // Shared/default channel: only answers for the facility explicitly pinned by env.
+    const defaultSecret = process.env.LINE_CHANNEL_SECRET
+    if (!defaultSecret || !verifyLineSignature(body, signature, defaultSecret)) {
+      return NextResponse.json({ error: 'Invalid signature' }, { status: 401 })
+    }
+    const defaultFacilityId = process.env.LINE_DEFAULT_FACILITY_ID
+    if (defaultFacilityId) {
+      const { data } = await supabase
+        .from('facilities')
+        .select('*')
+        .eq('id', defaultFacilityId)
+        .eq('line_bot_active', true)
+        .maybeSingle()
+      facility = data
+    }
+  }
+
+  const webhookBody: LineWebhookBody = JSON.parse(body)
+  const accessToken = facility?.line_channel_access_token || process.env.LINE_CHANNEL_ACCESS_TOKEN!
 
   for (const event of webhookBody.events) {
     if (event.type !== 'message' || event.message?.type !== 'text') continue
 
-    const userMessage = event.message.text || ''
+    const userMessage = (event.message.text || '').slice(0, 2000)
     const lineUserId = event.source.userId
 
-    // Find facility by LINE channel (for multi-tenant, match by destination)
-    // For MVP, use the first active facility with LINE configured
-    const { data: facility } = await supabase
-      .from('facilities')
-      .select('*')
-      .eq('line_bot_active', true)
-      .limit(1)
-      .single()
-
     if (!facility) {
-      await replyMessage(event.replyToken, [{ type: 'text', text: 'サービスは現在準備中です。' }], process.env.LINE_CHANNEL_ACCESS_TOKEN!)
+      await replyMessage(event.replyToken, [{ type: 'text', text: 'サービスは現在準備中です。' }], accessToken)
       continue
     }
 
@@ -162,7 +178,7 @@ export async function POST(request: Request) {
       await replyMessage(
         event.replyToken,
         [{ type: 'text', text: errorMessages.ja }],
-        process.env.LINE_CHANNEL_ACCESS_TOKEN!
+        accessToken
       )
     }
   }

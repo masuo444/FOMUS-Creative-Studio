@@ -6,6 +6,9 @@ import { detectLanguageFast, type SupportedLanguage } from '@/lib/ai/language-de
 import { classifyIntent } from '@/lib/ai/intent-classifier'
 import { generateResponse } from '@/lib/ai/response-generator'
 import { rateLimit } from '@/lib/rate-limit'
+import { isUuid } from '@/lib/security'
+
+const MAX_MESSAGE_LENGTH = 2000
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY || '' })
 
@@ -24,14 +27,28 @@ export async function POST(request: Request) {
   }
 
   try {
-    const { facilityId, message, channelUserId } = await request.json()
-    if (!facilityId || !message) {
+    const { facilityId, message } = await request.json()
+    if (!isUuid(facilityId) || typeof message !== 'string' || !message.trim()) {
       return NextResponse.json({ error: 'Missing required fields' }, { status: 400 })
+    }
+    if (message.length > MAX_MESSAGE_LENGTH) {
+      return NextResponse.json({ error: 'Message too long' }, { status: 413 })
+    }
+    // 会話の保存先は常にログイン中ユーザー自身（他人のLINE会話履歴を読み書きさせない）
+    const channelUserId = `web:${user.id}`
+
+    // Verify user has access to facility (RLS: owner or active member only)
+    const { data: allowed } = await supabase
+      .from('facilities')
+      .select('id')
+      .eq('id', facilityId)
+      .maybeSingle()
+    if (!allowed) {
+      return NextResponse.json({ error: 'Facility not found' }, { status: 404 })
     }
 
     const admin = createAdminClient()
 
-    // Verify user has access to facility
     const { data: facility } = await admin
       .from('facilities')
       .select('*')
@@ -49,7 +66,7 @@ export async function POST(request: Request) {
       .from('ai_conversations')
       .select('role, content')
       .eq('facility_id', facilityId)
-      .eq('channel_user_id', channelUserId || `web:${user.id}`)
+      .eq('channel_user_id', channelUserId)
       .order('created_at', { ascending: false })
       .limit(6)
 
@@ -92,7 +109,7 @@ export async function POST(request: Request) {
       {
         facility_id: facilityId,
         channel: 'web',
-        channel_user_id: channelUserId || `web:${user.id}`,
+        channel_user_id: channelUserId,
         detected_language: detectedLang,
         role: 'user',
         content: message,
@@ -101,7 +118,7 @@ export async function POST(request: Request) {
       {
         facility_id: facilityId,
         channel: 'web',
-        channel_user_id: channelUserId || `web:${user.id}`,
+        channel_user_id: channelUserId,
         detected_language: detectedLang,
         role: 'assistant',
         content: aiResponse,
